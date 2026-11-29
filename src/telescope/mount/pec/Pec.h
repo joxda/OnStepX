@@ -37,6 +37,15 @@ class Pec {
       void init();
       void poll();
 
+      // account for elapsed guiding before changing guide.rateAxis1, or closing a recording slot
+      void accumulateGuideSteps();
+
+      // worm position, in steps from the index plus one, or 0 if the index isn't known
+      // for keeping the index across a reset of axis1's motor step count (park, unpark and home)
+      long getWormPosition();
+      // puts the index back so the worm is at this position, after the motor step count was reset
+      void setWormPosition(long value);
+
       PecSettings settings = { false, PEC_NONE, PEC_STEPS_PER_WORM_ROTATION };
     #endif
 
@@ -45,8 +54,8 @@ class Pec {
       // disable PEC
       void disable();
 
-      // applies low pass filter to smooth noise in PEC data and linear regression
-      void cleanup();
+      // smooth and remove drift for playback without modifying the raw table
+      float getPlaybackSteps(long index);
     #endif
   
     double    stepsPerSiderealSecond    = 0.0L;
@@ -58,6 +67,7 @@ class Pec {
       uint8_t  senseHandle              = 0;
 
       bool     wormIndexState           = false;
+      bool     wormIndexStateValid      = false;  // wormIndexState was read on the last poll, PEC wasn't paused
       bool     wormIndexSenseThisSecond = false;
       long     wormRotationSteps        = 0;      // step position in worm rotation sequence
       long     wormSenseSteps           = 0;      // step position
@@ -67,13 +77,17 @@ class Pec {
       long     wormRotationElapsedSeconds = 0;    // seconds counted since wormRotationStartTimeFs
       long     wormRotationSeconds      = 0;      // time for a worm rotation, in seconds
       unsigned long accGuideStartTime   = 0;
+      bool     accGuideTimeValid        = false;  // micros() can legitimately be zero or wrap
 
       double   accGuideAxis1            = 0.0L;
+      float    accBlendAxis1            = 0.0F;   // rounding left over from the weighted average, in steps
+      float    playbackMean             = 0.0F;   // raw table's mean correction, in steps per second
+      bool     playbackDirty            = true;   // recalculate the mean after recording or editing
 
       bool     bufferStart              = false;
       long     bufferIndex              = 0;      // index into the pec buffer
       long     lastBufferIndex          = 0;      // buffer index at the last once a second update
-      int8_t*  buffer;
+      int8_t*  buffer;                            // unsmoothed per-second corrections, also used for averaging and NV
     #endif
 
     IvPartition nvIv;

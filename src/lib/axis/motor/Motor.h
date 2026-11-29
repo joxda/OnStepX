@@ -126,7 +126,7 @@ class Motor {
     Direction getDirection();
 
     // microstep sequencer steps
-    int getSequencerSteps() { return 1; };
+    virtual int getSequencerSteps() { return 1; };
 
     // set slewing state (hint that we are about to slew or are done slewing)
     virtual void setSlewing(bool state) { UNUSED(state); }
@@ -172,12 +172,13 @@ class Motor {
 
     bool calibrating = false;                  // shadow disable when calibrating
 
-  protected:
     // disable backlash compensation, to work properly there must be an enable call to match
     void disableBacklash();
 
     // enable backlash compensation, to work properly this must be proceeded by a disable call
     void enableBacklash();
+
+  protected:
 
     volatile uint8_t axisNumber = 0;           // axis number for this motor (1 to 9 in OnStepX)
     char axisPrefix[32];                       // prefix for debug messages

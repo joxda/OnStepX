@@ -230,12 +230,12 @@ consistent.
 ## During playback
 
 - PEC advances the buffer index once per sidereal second
-- it looks up the correction for the current worm segment
+- it computes the playback correction for the next worm segment
 - it applies that as a fractional tracking-rate offset
 
 ## One subtle detail
 
-- playback uses the correction from one second earlier than the current segment
+- playback uses the correction from one second ahead of the current segment
 
 The code comments describe this as a rough latency estimate between image
 acquisition and response.
@@ -247,9 +247,18 @@ So PEC playback is intentionally shifted slightly ahead in effect.
 ## During recording
 
 - guide contribution on axis1 is accumulated
+- elapsed motion at the old requested rate is accounted for before every RA
+  guide-rate change, including continuous guiding, timed pulses, and reversals
+- the PEC poll also flushes the elapsed interval before storing each ended slot
 - once per sidereal second, that accumulated correction is quantized into a
   small signed step value
-- that value becomes the PEC table entry for the current buffer slot
+- that value becomes the PEC table entry for the second that has just ended
+
+The guide clock starts fresh when recording begins and is invalidated when PEC
+is disabled or recording is interrupted. Zero and wraparound values of
+`micros()` are valid timestamps. Fractional guide steps carry between slots.
+This measures requested guide motion; Axis application delay and physical motor
+response are not measured by this accounting.
 
 ## If this is not the first recording
 
@@ -274,36 +283,53 @@ So PEC playback is intentionally shifted slightly ahead in effect.
 That lets users refine an existing PEC table rather than always replacing it
 from scratch.
 
-## Cleanup After Recording
+## Smoothing During Playback
 
 ## When recording finishes
 
 - PEC automatically switches to play
-- the table is run through a cleanup pass
+- the recorded table remains unsmoothed, including the per-slot weighted averages
 
-## Cleanup includes
+## Playback processing includes
 
-- a low-pass smoothing pass
-- a linear-regression style correction so the total sequence sums close to zero
+- optional smoothing using a symmetric circular binomial low-pass filter, with
+  `PEC_FILTER` specifying its radius from 0 to 5 sidereal seconds (default 4)
+- subtraction of the raw table's mean to remove net cycle drift before rate limiting
 
 That last part matters because PEC corrections should not create a long-term
 net tracking bias over a whole worm cycle.
 
-## If the cleanup result looks unreasonable
+Each output reads its neighbors directly from the raw table. The table already
+contains the full cycle, so this needs no second buffer and adds no playback
+delay. Fractional corrections are retained until converted to a tracking rate.
 
-- PEC invalidates the recorded data
-- PEC drops back to `PEC_NONE`
+Set `#define PEC_FILTER 0` in `Config.h` to bypass smoothing, for example when
+uploading an already processed curve or preserving faster repeatable detail.
+Values 1 through 5 include that many slots on either side of the current slot,
+with more weight toward the center. Radius 1 uses `[1, 2, 1]/4`; radius 2 uses
+`[1, 4, 6, 4, 1]/16`. The default radius 4 uses
+`[1, 8, 28, 56, 70, 56, 28, 8, 1]/256`. Radius 5 spans eleven slots.
+Mean drift correction and rate limiting remain active in either mode. This is
+a compile-time option; changing it does not alter the table or require recording
+again.
+
+Recording, table read/write commands, and NV saves all use the unsmoothed table.
+Repeat recording blends one-third new data with two-thirds existing data, with
+rounding carried between slots. Filtering never feeds back into those averages.
+
+Existing saved tables are retained, even though older firmware smoothed them in
+place. New recordings progressively replace that older contribution. Uploaded
+tables also pass through the playback filter when it is enabled.
 
 ## Why The Sum Matters
 
 A PEC table is supposed to redistribute tracking slightly over the worm cycle,
 not permanently add or subtract motion over a full cycle.
 
-## So after cleanup
+## Before playback rate limiting
 
-- the total correction sequence should roughly cancel out
-
-That is why PEC does a "reality check" on the residual sum.
+- the filtered correction sequence sums approximately to zero over a full cycle
+- rate limiting still bounds each correction and can affect that sum if it clips
 
 ## Park / Unpark Interaction
 
@@ -353,7 +379,7 @@ feature. It is not independent of park state.
 - at the right timing boundary PEC enters `PEC_RECORD`
 - guide activity is accumulated into one-second corrections
 - after one worm cycle, recording finishes
-- cleanup runs
+- the unsmoothed table is retained for saving and later recording averages
 - PEC switches into playback
 
 ## Example 3: Mount stops tracking during playback
@@ -414,7 +440,7 @@ That is why local code reading can still leave the feature feeling opaque.
 - indexing tells PEC where the table starts
 - playback applies one correction slot each sidereal second
 - recording learns those slots from guide activity
-- cleanup makes the finished table smooth and net-neutral over the full cycle
+- playback smooths the raw table and removes its mean without modifying it
 
 If you keep that model in mind, the rest of the state machine becomes much
 easier to follow.

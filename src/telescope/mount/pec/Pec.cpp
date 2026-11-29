@@ -71,13 +71,17 @@
         } else {
           VF("MSG: Mount, PEC allocated buffer "); V(bufferSize * (long)sizeof(*buffer)); VLF(" bytes");
 
-          bool bufferNeedsInit = true;
-          nvIv.readBytes(0, buffer, bufferSize);
-          for (int i = 0; i < bufferSize; i++) { if (buffer[i] != 0) bufferNeedsInit = false; }
-          if (bufferNeedsInit) {
-            for (int i = 0; i < bufferSize; i++) buffer[i] = 0; 
-            nvIv.writeBytes(0, buffer, bufferSize);
+          if (nvIv.readBytes(0, buffer, bufferSize) != NvVolume::Status::Ok) {
+            free(buffer);
+            buffer = nullptr;
+            bufferSize = 0;
+            settings.state = PEC_NONE;
+            settings.recorded = false;
+            initError.value = true;
+            DLF("ERR: Pec::init(), reading PEC data failed - PEC disabled");
+            return;
           }
+          playbackDirty = true;
 
           if (settings.state > PEC_RECORD) {
             settings.state = PEC_NONE;
@@ -88,9 +92,6 @@
           if (!settings.recorded) settings.state = PEC_NONE;
 
           #if (PEC_SENSE) == OFF
-            #if GOTO_FEATURE == ON
-              park.settings.wormSensePositionSteps = 0;
-            #endif
             settings.state = PEC_NONE;
           #else
             VLF("MSG: Mount, PEC adding sense");
@@ -120,9 +121,11 @@
     #if (PEC_SENSE) == OFF
       wormSenseFirst = true;
     #else
-      static int lastState;
-      lastState = wormIndexState;
+      bool lastState = wormIndexState;
       wormIndexState = sense.isOn(senseHandle);
+
+      // after a pause there's no earlier reading, so a sensor that is already on isn't an edge
+      if (!wormIndexStateValid) { lastState = wormIndexState; wormIndexStateValid = true; }
 
       // digital or analog pec sense, with 60 second delay before redetect
       long dist;
@@ -130,7 +133,8 @@
 
       if (wormIndexSenseThisSecond && dist > stepsPerSiderealSecond*2.0) wormIndexSenseThisSecond = false;
 
-      if (dist > stepsPerSiderealSecond*60.0 && wormIndexState != lastState && wormIndexState == true) {
+      // the 60 second delay only applies once an index has been found, the first one is taken wherever it is
+      if ((!wormSenseFirst || dist > stepsPerSiderealSecond*60.0) && wormIndexState != lastState && wormIndexState == true) {
         VLF("MSG: Mount, PEC index detected");
         wormSenseSteps = axis1Steps;
         wormSenseFirst = true;
@@ -140,7 +144,12 @@
 
     #endif
 
-    if (settings.state == PEC_NONE) { rate = 0.0F; return; }
+    if (settings.state == PEC_NONE) {
+      accGuideTimeValid = false;
+      accGuideStartTime = 0;
+      rate = 0.0F;
+      return;
+    }
     if (!wormSenseFirst) return;
 
     // worm step position corrected for any index found
@@ -188,6 +197,9 @@
         wormRotationStartTimeFs = lastFs;
         wormRotationElapsedSeconds = 0;
         accGuideAxis1 = 0.0L;
+        accBlendAxis1 = 0.0F;
+        accGuideStartTime = micros();
+        accGuideTimeValid = true;
       }
     } else
     // and once the PEC data is all stored, indicate that it's valid and start using it
@@ -195,7 +207,8 @@
       VLF("MSG: Mount, PEC recording complete switched to playing");
       settings.state = PEC_PLAY;
       settings.recorded = true;
-      cleanup();
+      // Apply the first playback correction now, even though the slot hasn't changed.
+      lastBufferIndex = -1;
     }
 
     // reset the buffer index to match the worm index
@@ -211,55 +224,107 @@
     if ((long)(lastFs - wormRotationStartTimeFs) >= lroundf((wormRotationElapsedSeconds + 1)*FRACTIONAL_SEC)) { wormRotationElapsedSeconds++; bufferIndex++; }
     bufferIndex = ((bufferIndex % wormRotationSeconds) + wormRotationSeconds) % wormRotationSeconds;
 
-    // accumulate guide steps for PEC
-    if (guide.rateAxis1 != 0.0F) {
-      if (accGuideStartTime != 0) accGuideAxis1 += stepsPerMicroSecond*(micros() - accGuideStartTime)*guide.rateAxis1;
-      accGuideStartTime = micros();
-      if (accGuideStartTime == 0) accGuideStartTime = 1;
-    } else accGuideStartTime = 0;
+    // Flush the current guide interval before storing the second that just ended.
+    accumulateGuideSteps();
 
     // falls in whenever the pecIndex changes, which is once a sidereal second
     if (bufferIndex != lastBufferIndex) {
+      // the slot for the second that has just ended
+      long endedIndex = lastBufferIndex;
       lastBufferIndex = bufferIndex;
 
       // assume no change to tracking rate
+      float lastRate = rate;
       rate = 0.0F;
 
       if (settings.state == PEC_RECORD) {
-        // get guide steps taken from the accumulator
+        // get guide steps taken from the accumulator, during the second that has just ended
         int i = round(accGuideAxis1);
 
         // stay within +/- one sidereal rate for corrections
         if (i < -stepsPerSiderealSecondI) i = -stepsPerSiderealSecondI;
         if (i >  stepsPerSiderealSecondI) i =  stepsPerSiderealSecondI;
 
-        // apply weighted average
-        if (!firstRecording) i = (i + (int)buffer[bufferIndex]*2)/3;
-
-        // restrict to valid range and store
+        // restrict to valid range
         if (i < -127) i = -127; else if (i >  127) i = 127;
 
-        // remove steps from the accumulator
+        // remove steps from the accumulator, before averaging so only the rounding and range limits carry over
         accGuideAxis1 -= i;
 
-        buffer[bufferIndex] = i;
+        // apply weighted average, carrying its rounding over to the next second so no steps are lost
+        if (!firstRecording) {
+          float blend = (i + buffer[endedIndex]*2)/3.0F + accBlendAxis1;
+          i = lroundf(blend);
+          if (i < -127) i = -127; else if (i >  127) i = 127;
+          accBlendAxis1 = blend - i;
+        }
+
+        buffer[endedIndex] = i;
+        playbackDirty = true;
       }
 
       if (settings.state == PEC_PLAY) {
-        // adjust one second before the value was recorded, an estimate of the latency between image acquisition and response
+        // play the next second's value, one second before it was recorded, an estimate of the latency between image acquisition and response
         // if sending values directly to OnStep from PECprep, etc. be sure to account for this
-        // number of steps ahead or behind for this 1 second slot, up to +/-127
-        int j = bufferIndex - 1; if (j == -1) j += wormRotationSeconds;
-        int i = buffer[j];
+        // filtered, drift-corrected steps ahead or behind for this one-second slot
+        int j = bufferIndex + 1; if (j == wormRotationSeconds) j = 0;
+        float i = getPlaybackSteps(j);
         if (i >  stepsPerSiderealSecondI) i =  stepsPerSiderealSecondI;
         if (i < -stepsPerSiderealSecondI) i = -stepsPerSiderealSecondI;
         rate = i/stepsPerSiderealSecond;
       }
+
+      // apply the new rate now, not at the mount's next once a second update
+      if (rate != lastRate) mount.update();
     }
+  }
+
+  // Integrate the old requested rate before Guide changes it. Polling also flushes
+  // this interval, so guide starts/stops/reversals between polls aren't lost.
+  void Pec::accumulateGuideSteps() {
+    bool recording = settings.state == PEC_RECORD && mount.isTracking() && guide.state <= GU_PULSE_GUIDE;
+    #if GOTO_FEATURE == ON
+      recording = recording && park.state == PS_UNPARKED && goTo.state == GS_NONE;
+    #endif
+    if (!recording) {
+      accGuideTimeValid = false;
+      accGuideStartTime = 0;
+      return;
+    }
+
+    unsigned long now = micros();
+    if (accGuideTimeValid) {
+      accGuideAxis1 += stepsPerMicroSecond*(unsigned long)(now - accGuideStartTime)*guide.rateAxis1;
+    }
+    accGuideStartTime = now;
+    accGuideTimeValid = true;
+  }
+
+  // worm position, in steps from the index plus one, or 0 if the index isn't known
+  long Pec::getWormPosition() {
+    if (!wormSenseFirst || settings.wormRotationSteps <= 0) return 0;
+    long steps = (axis1.getMotorPositionSteps() - wormSenseSteps) % settings.wormRotationSteps;
+    if (steps < 0) steps += settings.wormRotationSteps;
+    return steps + 1;
+  }
+
+  // puts the index back so the worm is at this position, after the motor step count was reset
+  void Pec::setWormPosition(long value) {
+    if (value <= 0 || value > settings.wormRotationSteps) return;
+    wormSenseSteps = axis1.getMotorPositionSteps() - (value - 1);
+    wormSenseFirst = true;
+    VLF("MSG: Mount, PEC index position restored");
   }
 
   // disable PEC
   void Pec::disable() {
+    accGuideTimeValid = false;
+    accGuideStartTime = 0;
+    #if (PEC_SENSE) != OFF
+      // the index sensor isn't read while paused
+      wormIndexStateValid = false;
+    #endif
+
     // give up recording if we stop tracking at the sidereal rate
     // don't zero the PEC offset, we don't want things moving and it really doesn't matter 
     if (settings.state == PEC_RECORD || settings.state == PEC_READY_RECORD) {
@@ -275,62 +340,31 @@
     } 
   }
 
-  // applies low pass filter to smooth noise in PEC data and linear regression
-  void Pec::cleanup() {
-    VLF("MSG: Mount, applying low pass filter to PEC data");
-    int i,J1,J4,J9,J17;
-    for (int scc = 3; scc < wormRotationSeconds + 3; scc++) {
-      i = buffer[scc % wormRotationSeconds];
-
-      J1 = lroundf(i*0.01F);
-      J4 = lroundf(i*0.04F);
-      J9 = lroundf(i*0.09F);
-      J17 = lroundf(i*0.17F);
-      // Wrap the leftmost tap before taking the remainder; scc starts at 3.
-      int j = (scc - 4 + wormRotationSeconds) % wormRotationSeconds;
-      buffer[j] = buffer[j] + J1;
-      buffer[(scc - 3) % wormRotationSeconds] = (buffer[(scc - 3) % wormRotationSeconds]) + J4;
-      buffer[(scc - 2) % wormRotationSeconds] = (buffer[(scc - 2) % wormRotationSeconds]) + J9;
-      buffer[(scc - 1) % wormRotationSeconds] = (buffer[(scc - 1) % wormRotationSeconds]) + J17;
-      buffer[(scc    ) % wormRotationSeconds] = (buffer[(scc    ) % wormRotationSeconds]) - (J17+J17+J9+J9+J4+J4+J1+J1);
-      buffer[(scc + 1) % wormRotationSeconds] = (buffer[(scc + 1) % wormRotationSeconds]) + J17;
-      buffer[(scc + 2) % wormRotationSeconds] = (buffer[(scc + 2) % wormRotationSeconds]) + J9;
-      buffer[(scc + 3) % wormRotationSeconds] = (buffer[(scc + 3) % wormRotationSeconds]) + J4;
-      buffer[(scc + 4) % wormRotationSeconds] = (buffer[(scc + 4) % wormRotationSeconds]) + J1;
+  // Optional circular, symmetric binomial filter, spanning +/-PEC_FILTER seconds.
+  // Neither smoothing nor drift removal feeds back into recording.
+  float Pec::getPlaybackSteps(long index) {
+    if (wormRotationSeconds <= 0) return 0.0F;
+    if (playbackDirty) {
+      long sum = 0;
+      for (long i = 0; i < wormRotationSeconds; i++) sum += buffer[i];
+      playbackMean = (float)sum/wormRotationSeconds;
+      playbackDirty = false;
     }
 
-    // linear regression
-    VLF("MSG: Mount, applying linear regression to PEC data");
-    // the number of steps added should equal the number of steps subtracted (from the cycle)
-    // first, determine how far we've moved ahead or backward in steps
-    long stepsSum = 0; for (int scc = 0; scc < wormRotationSeconds; scc++) stepsSum += buffer[scc];
-
-    // this is the correction coefficient for a given location in the sequence
-    float Ccf = (float)stepsSum/wormRotationSeconds;
-
-    // now, apply the correction to the sequence to make the PEC adjustments null out
-    // this process was simulated in a spreadsheet and the roundoff error might leave us at +/- a step which is tacked on at the beginning
-    long lp2 = 0; stepsSum = 0; 
-    for (int scc = 0; scc < wormRotationSeconds; scc++) {
-      // the correction, "now"
-      long lp1 = lroundf(-scc*Ccf);
-      
-      // if the correction increases or decreases then add or subtract that many steps
-      buffer[scc] = buffer[scc] + (lp1 - lp2);
-
-      // sum the values for a final adjustment, if necessary
-      stepsSum += buffer[scc];
-      lp2 = lp1;
-    }
-    buffer[0] -= stepsSum;
-
-    // a reality check, make sure the buffer data looks good, if not forget it
-    if (stepsSum < -2 || stepsSum > 2) {
-      DF("ERR: Pec::cleanup(), linear regression residual "); D(stepsSum);
-      if (stepsSum > 2) { DLF(" > threshold of 2"); } else { DLF(" < threshold of -2"); }
-      settings.recorded = false;
-      settings.state = PEC_NONE;
-    }
+    #if PEC_FILTER > 0
+      long weightedSteps = 0;
+      int weight = 1;
+      for (int tap = 0; tap <= 2*PEC_FILTER; tap++) {
+        long slot = (index + tap - PEC_FILTER + wormRotationSeconds) % wormRotationSeconds;
+        weightedSteps += (long)weight*buffer[slot];
+        // Generate row 2*PEC_FILTER of Pascal's triangle without a coefficient buffer.
+        weight = weight*(2*PEC_FILTER - tap)/(tap + 1);
+      }
+      // Binomial weights sum to 2^(2*radius). Normalize before removing cycle drift.
+      return weightedSteps/(float)(1UL << (2*PEC_FILTER)) - playbackMean;
+    #else
+      return buffer[index] - playbackMean;
+    #endif
   }
 
 #endif
