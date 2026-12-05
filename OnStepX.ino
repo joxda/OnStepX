@@ -44,13 +44,14 @@
 #define FirmwareName                "On-Step"
 #define FirmwareVersionMajor        10
 #define FirmwareVersionMinor        29     // minor version 00 to 99
-#define FirmwareVersionPatch        "f"    // for example major.minor patch: 10.03c
+#define FirmwareVersionPatch        "g"    // for example major.minor patch: 10.03c
 #define FirmwareVersionConfig       6      // internal, for tracking configuration file changes
 
 #include "src/Common.h"
 #include "src/Validate.h"
 #include "src/lib/nv/Nv.h"
 #include "src/lib/analog/Analog.h"
+#include "src/lib/gpioEx/GpioEx.h"
 #include "src/lib/sense/Sense.h"
 #include "src/lib/tasks/OnTask.h"
 
@@ -69,8 +70,7 @@ void sensesPoll() {
 
 void setup() {
   #if ADDON_SELECT_PIN != OFF
-    pinMode(ADDON_SELECT_PIN, OUTPUT);
-    digitalWrite(ADDON_SELECT_PIN, HIGH);
+    pinModeEx2(ADDON_SELECT_PIN, OUTPUT, HIGH);
   #endif
 
   #if DEBUG != OFF

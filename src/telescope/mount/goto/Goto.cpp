@@ -396,6 +396,10 @@ void Goto::abort() {
   if (state == GS_GOTO && stage > GG_READY_ABORT) stage = GG_READY_ABORT;
 }
 
+void Goto::rebaseSiderealTime(double radians) {
+  if (state == GS_GOTO) target.r += radians;
+}
+
 // general status checks ahead of sync or goto
 CommandError Goto::validate() {
   if (!axis1.isEnabled())      return CE_SLEW_ERR_IN_STANDBY;
@@ -405,6 +409,7 @@ CommandError Goto::validate() {
   // Homing also starts its own goto; competing requests must not abort it.
   if (home.state == HS_HOMING && state != GS_NONE) return CE_SLEW_IN_MOTION;
   if (state != GS_NONE)        return CE_SLEW_IN_SLEW;
+  guide.stopPulseGuides();
   if (guide.state != GU_NONE)  return CE_SLEW_IN_MOTION;
   if (mount.isSlewing())       return CE_SLEW_IN_MOTION;
   if (limits.isGotoError())    return CE_SLEW_ERR_OUTSIDE_LIMITS;
@@ -748,6 +753,19 @@ float Goto::usPerStepLowerLimit() {
   // average required goto us rates for each axis with any micro-step mode switching applied
   float r_us_axis1 = r_us/axis1.getStepsPerStepSlewing();
   float r_us_axis2 = r_us/axis2.getStepsPerStepSlewing();
+
+  #if STEP_DIR_PIO == ON
+    const float maxSteps1 = axis1.motor->getFrequencyStepsMax();
+    const float maxSteps2 = axis2.motor->getFrequencyStepsMax();
+    if (maxSteps1 > 0) r_us_axis1 = 1000000.0F/maxSteps1;
+    if (maxSteps2 > 0) r_us_axis2 = 1000000.0F/maxSteps2;
+    if (maxSteps1 > 0 || maxSteps2 > 0) {
+      // The axes have independent generators. Constrain the common angular slew
+      // rate to the slower axis, including gearing and the axis2 rate multiplier.
+      const float axis2Scale = (axis2.getStepsPerMeasure()/axis1.getStepsPerMeasure())*((float)AXIS2_SLEW_RATE_PERCENT/100.0F);
+      return fmax(r_us_axis1, r_us_axis2*axis2Scale);
+    }
+  #endif
 
   // average in axis2 step rate scaling for drives where the reduction ratio isn't equal
   r_us = (1.0F/(1.0F/r_us_axis1 + 1.0F/r_us_axis2))*2.0F;
