@@ -7,7 +7,7 @@
 // PINMAPS
 #define PINMAP_FIRST                1
 
-#define FYSETC_E4                   1      // FYSETC E4 Version 1.0, *** EXPERIMENTAL, MAY BE REMOVED AT ANY TIME ***
+#define FYSETC_E4                   1      // FYSETC E4 Version 1.0, ESP32 3D printer board
 
 #define FYSETC_S6                   2      // FYSETC S6 Version 1.2, 3D printer board, a 6-axis design
 #define FYSETC_S6_1                 3      // FYSETC S6 Version 1.2
@@ -42,7 +42,9 @@
 
 #define SAL_XB1                     24     // SAL-XB1 telescope mount controller
 
-#define PINMAP_LAST                 24
+#define BTT_SKR3_EZ                 26     // BIGTREETECH SKR 3 EZ v1.0, STM32H743VI/H723VG
+
+#define PINMAP_LAST                 26
 
 // WEATHER sensors (temperature, pressure, and humidity)
 #define WEATHER_FIRST               1
@@ -76,6 +78,7 @@
 #define FORK_TAC                    8      // FORK, w/tangent arm Declination and geometry correction
 #define ALTAZM_UNL                  9      // ALTAZM, w/unlimited Azmiuth motion
 #define MOUNT_TYPE_LAST             9
+#define TRACKER                     5      // Runtime/SWS selection only; uses FORK geometry
 
 // MOUNT COORDS
 #define MOUNT_COORDS_FIRST          1
