@@ -18,6 +18,7 @@
 #include "../startupAuthority/StartupAuthority.h"
 #include "../status/Status.h"
 #include "GotoPlanner.h"
+#include "GotoSynchronous.h"
 
 #if GOTO_FEATURE == ON
 inline void gotoWrapper() { goTo.poll(); }
@@ -67,6 +68,10 @@ void Goto::init() {
       AXIS1_TARGET_TOLERANCE != 0.0F || AXIS2_TARGET_TOLERANCE != 0.0F || mount.hasAbsoluteEncoders()) encodersPresent = true;
 
   updateAccelerationRates();
+
+  #if GOTO_FEATURE == ON && GOTO_PLANNER == ON
+    gotoPlanner.init();
+  #endif
 }
 
 // goto to equatorial target position (Native coordinate system) using the defaut preferredPierSide
@@ -92,6 +97,10 @@ CommandError Goto::request(Coordinate coords, PierSideSelect pierSideSelect, boo
   CommandError e = setTarget(&coords, pierSideSelect);
   if (e == CE_SLEW_IN_SLEW) { abort(); return e; }
   if (e != CE_NONE) return e;
+
+  #if GOTO_PLANNER == ON
+    routeRefused = false;
+  #endif
 
   lastAlignTarget = target;
 
@@ -149,11 +158,6 @@ CommandError Goto::request(Coordinate coords, PierSideSelect pierSideSelect, boo
     waypoint(&current);
   }
 
-  #if GOTO_PLANNER == ON
-    e = planSegment();
-    if (e != CE_NONE) { stage = GG_NONE; state = GS_NONE; return e; }
-  #endif
-
   // allow goto and enable tracking after any of the limits below are exceeded
   // typically these are triggered by tracking into the relevant limit and
   // a goto is safe since it should always move away from the limit else it wouldn't be allowed
@@ -178,7 +182,13 @@ CommandError Goto::request(Coordinate coords, PierSideSelect pierSideSelect, boo
     VLF("MSG: Mount, create goto monitor task (idle, priority 3)... success");
     VLF("MSG: Mount, attempting goto");
 
-    e = startAutoSlew();
+    #if GOTO_PLANNER == ON
+      // Accept now; the goto waits for planning, with refusals reported through mount status.
+      queuePlan(true);
+      e = CE_NONE;
+    #else
+      e = startAutoSlew();
+    #endif
     if (e != CE_NONE) {
       VF("MSG: Mount, goto failed with error "); VL(e);
       // undo the goto: stop an axis that did start and remove the monitor, so no goto is left running
@@ -508,9 +518,21 @@ void Goto::waypoint(Coordinate *current) {
 
 // monitor goto
 void Goto::poll() {
-  // abort if either axis encounters a limit
-  if (stage != GG_ABORT &&
-      (stage == GG_READY_ABORT || axis1.motionError(DIR_BOTH) || axis2.motionError(DIR_BOTH))) {
+  // Check for an abort or motion error before a delayed axis can start.
+  bool abortRequested = stage != GG_ABORT &&
+    (stage == GG_READY_ABORT || axis1.motionError(DIR_BOTH) || axis2.motionError(DIR_BOTH));
+
+  // start a delayed axis, a goto with an axis that failed to start is aborted
+  bool startFailed = false;
+  #if GOTO_SYNCHRONOUS == ON
+    if (stage != GG_ABORT && !abortRequested) {
+      CommandError e = gotoSynchronous.poll();
+      if (e != CE_NONE) { VF("MSG: Mount, goto delayed axis start failed with error "); VL(e); startFailed = true; }
+    }
+  #endif
+
+  // abort for a pending request, a motion error, or a failed delayed start
+  if (abortRequested || startFailed) {
     VLF("MSG: Mount, goto abort requested");
     stage = GG_ABORT;
     meridianFlipHome.paused = false;
@@ -518,6 +540,35 @@ void Goto::poll() {
     axis1.autoSlewAbort();
     axis2.autoSlewAbort();
   }
+
+  #if GOTO_SYNCHRONOUS == ON
+    if (stage == GG_ABORT) gotoSynchronous.cancel();
+  #endif
+
+  #if GOTO_PLANNER == ON
+    if (planPending) {
+      if (stage == GG_ABORT) {
+        planPending = false;
+        slewPending = false;
+        initialPlan = false;
+        tasks.setPriority(taskHandle, 3);
+        // Cleanup must also run on a normal-priority pass, after this callback returns.
+        return;
+      }
+      CommandError e = planSegment();
+      planPending = false;
+      tasks.setPriority(taskHandle, 3);
+      if (stage > GG_READY_ABORT && e != CE_NONE) { routeRefused = true; stage = GG_READY_ABORT; }
+      return;
+    }
+    if (slewPending) {
+      slewPending = false;
+      if (stage > GG_READY_ABORT) {
+        startSegment();
+        return;
+      }
+    }
+  #endif
 
   const unsigned long now = millis();
 
@@ -542,7 +593,7 @@ void Goto::poll() {
       if (stage == GG_WAYPOINT_ROUTE) {
         VLF("MSG: Mount, goto route waypoint reached");
         if (!gotoPlanner.nextWaypoint(&destination)) { stage = routeStage; destination = routeDestination; }
-        startAutoSlew();
+        if (!startSegment()) goto skip;
       } else
     #endif
 
@@ -551,9 +602,11 @@ void Goto::poll() {
       stage = GG_WAYPOINT_HOME;
       destination = home.getPosition(CR_MOUNT);
       #if GOTO_PLANNER == ON
-        if (planSegment() != CE_NONE) { stage = GG_ABORT; goto skip; }
+        queuePlan();
+        return;
+      #else
+        if (!startSegment()) goto skip;
       #endif
-      startAutoSlew();
     } else
 
     if (stage == GG_WAYPOINT_HOME) {
@@ -565,9 +618,11 @@ void Goto::poll() {
       stage = GG_NEAR_DESTINATION_START;
       destination = target;
       #if GOTO_PLANNER == ON
-        if (planSegment() != CE_NONE) { stage = GG_ABORT; goto skip; }
+        queuePlan();
+        return;
+      #else
+        if (!startSegment()) goto skip;
       #endif
-      startAutoSlew();
     } else
 
     if (stage == GG_NEAR_DESTINATION_START) {
@@ -596,7 +651,7 @@ void Goto::poll() {
           slewDestinationDistHA = 0.0;
           slewDestinationDistDec = 0.0;
         }
-        startAutoSlew();
+        if (!startSegment()) goto skip;
       } else {
         stage = GG_DESTINATION;
         VLF("MSG: Mount, goto near destination skipped");
@@ -611,6 +666,9 @@ void Goto::poll() {
       // back to normal motor frequencies
       axis1.setFrequencyScale(1.0F);
       axis2.setFrequencyScale(1.0F);
+      #if GOTO_SYNCHRONOUS == ON
+        updateAccelerationRates();
+      #endif
 
       // kill this monitor
       tasks.setDurationComplete(taskHandle);
@@ -656,7 +714,12 @@ void Goto::poll() {
       float slowdownFactor2 = 1.0F;
       static float slowdownFactor1a = 1.0F;
       static float slowdownFactor2a = 1.0F;
-      if (a2 < last_a2) slowdownFactor2 = slowdownFactor; else slowdownFactor1 = slowdownFactor;
+      #if GOTO_SYNCHRONOUS == ON
+        slowdownFactor1 = slowdownFactor;
+        slowdownFactor2 = slowdownFactor;
+      #else
+        if (a2 < last_a2) slowdownFactor2 = slowdownFactor; else slowdownFactor1 = slowdownFactor;
+      #endif
 
       if (slowdownFactor1a < slowdownFactor1) { slowdownFactor1a += sfr; }
       if (slowdownFactor1a > slowdownFactor1) { slowdownFactor1a -= sfr; }
@@ -706,6 +769,22 @@ void Goto::poll() {
   }
 }
 
+// start the next segment of a goto in progress, a segment that fails to start aborts the goto
+bool Goto::startSegment() {
+  CommandError e = startAutoSlew();
+  if (e == CE_NONE) return true;
+  VF("MSG: Mount, goto segment failed to start with error "); VL(e);
+  axis1.autoSlewAbort();
+  axis2.autoSlewAbort();
+  #if GOTO_SYNCHRONOUS == ON
+    gotoSynchronous.cancel();
+  #endif
+  meridianFlipHome.paused = false;
+  meridianFlipHome.resume = false;
+  stage = GG_ABORT;
+  return false;
+}
+
 // start slews with approach correction and parking/homing support
 CommandError Goto::startAutoSlew() {
   CommandError e;
@@ -714,7 +793,12 @@ CommandError Goto::startAutoSlew() {
   nearTargetTimeoutAxis1 = now;
   nearTargetTimeoutAxis2 = now;
 
-  if (stage == GG_NEAR_DESTINATION || stage == GG_DESTINATION) {
+  bool offset = stage == GG_NEAR_DESTINATION || stage == GG_DESTINATION;
+  #if GOTO_SYNCHRONOUS == ON
+    // while tracking poll() aims this leg at the offset point, so the axes are scaled for that point
+    if (stage == GG_NEAR_DESTINATION_START && mount.isTracking()) offset = true;
+  #endif
+  if (offset) {
     destination.h -= slewDestinationDistHA;
     destination.d -= slewDestinationDistDec;
   }
@@ -734,8 +818,12 @@ CommandError Goto::startAutoSlew() {
 
   mountStatus.wake();
 
-  e = axis1.autoGoto(radsPerSecondCurrent);
-  if (e == CE_NONE) e = axis2.autoGoto(radsPerSecondCurrent*((float)(AXIS2_SLEW_RATE_PERCENT)/100.0F));
+  #if GOTO_SYNCHRONOUS == ON
+    e = gotoSynchronous.start(radsPerSecondCurrent, radsPerSecondCurrent*((float)(AXIS2_SLEW_RATE_PERCENT)/100.0F));
+  #else
+    e = axis1.autoGoto(radsPerSecondCurrent);
+    if (e == CE_NONE) e = axis2.autoGoto(radsPerSecondCurrent*((float)(AXIS2_SLEW_RATE_PERCENT)/100.0F));
+  #endif
 
   nearTargetTimeout = millis();
 
@@ -743,19 +831,84 @@ CommandError Goto::startAutoSlew() {
 }
 
 #if GOTO_PLANNER == ON
+void Goto::queuePlan(bool initial) {
+  planPending = true;
+  slewPending = true;
+  initialPlan = initial;
+  tasks.setPriority(taskHandle, 7);
+}
+
 // ask the planning engine for a route to the destination, the first waypoint becomes the destination
 CommandError Goto::planSegment() {
+  const GotoStage plannedStage = stage;
+  Coordinate plannedDestination = destination;
+  if (initialPlan) {
+    initialPlan = false;
+    CommandError e = checkApproach();
+    if (state != GS_GOTO || stage != plannedStage) return CE_NONE;
+    if (e != CE_NONE) return e;
+
+    // Preserve the upfront route check from home, but perform it before motion at background priority.
+    if (plannedStage == GG_WAYPOINT_HOME || plannedStage == GG_WAYPOINT_AVOID) {
+      Coordinate homePosition = home.getPosition(CR_MOUNT);
+      Coordinate fromHome = transform.instrumentToMount(homePosition.a1, homePosition.a2);
+      Coordinate aim = aimPoint(target, GG_NEAR_DESTINATION_START);
+      e = gotoPlanner.plan(&fromHome, &aim, GG_NEAR_DESTINATION_START);
+      if (state != GS_GOTO || stage != plannedStage) return CE_NONE;
+      if (e != CE_NONE) {
+        VF("MSG: Mount, goto refused, no route on from home, error "); VL(e);
+        return e;
+      }
+    }
+  }
+
   Coordinate current = transform.instrumentToMount(axis1.getInstrumentCoordinate(), axis2.getInstrumentCoordinate());
-  CommandError e = gotoPlanner.plan(&current, &destination, stage);
+  Coordinate aim = aimPoint(plannedDestination, plannedStage);
+  CommandError e = gotoPlanner.plan(&current, &aim, plannedStage);
+  // Yielded commands may cancel the goto. Never publish a route over the abort request.
+  if (state != GS_GOTO || stage != plannedStage) return CE_NONE;
   if (e != CE_NONE) { VF("MSG: Mount, goto route refused with error "); VL(e); return e; }
 
   Coordinate waypoint;
   if (gotoPlanner.nextWaypoint(&waypoint)) {
     VLF("MSG: Mount, goto route planned");
-    routeStage = stage;
-    routeDestination = destination;
+    routeStage = plannedStage;
+    routeDestination = plannedDestination;
     stage = GG_WAYPOINT_ROUTE;
     destination = waypoint;
+  }
+  return CE_NONE;
+}
+
+Coordinate Goto::aimPoint(Coordinate destination, GotoStage stage) {
+  bool offset = stage == GG_NEAR_DESTINATION || stage == GG_DESTINATION;
+  // while tracking the first leg to the target ends at the approach point, aimed there by startAutoSlew() or poll()
+  if (stage == GG_NEAR_DESTINATION_START && mount.isTracking()) offset = true;
+  if (offset) {
+    destination.h -= slewDestinationDistHA;
+    destination.d -= slewDestinationDistDec;
+  }
+  return destination;
+}
+
+// refuse a target inside a goto zone; the GOTO_OFFSET approach point must keep clear of every zone and limit, with a
+// clear leg from it to the target, else the goto goes to the target without it (as it would with GOTO_OFFSET 0)
+CommandError Goto::checkApproach() {
+  CommandError e = gotoPlanner.checkTarget(&target, false);
+  if (e != CE_NONE) return e;
+  if (slewDestinationDistHA == 0.0 && slewDestinationDistDec == 0.0) return CE_NONE;
+
+  Coordinate approach = target;
+  approach.h -= slewDestinationDistHA;
+  approach.d -= slewDestinationDistDec;
+  // past the pole the approach point isn't a position the planning engine can convert
+  bool clear = fabs(approach.d) <= Deg90;
+  if (clear) clear = gotoPlanner.checkTarget(&approach, true) == CE_NONE;
+  if (clear) clear = gotoPlanner.checkLeg(&approach, &target, true) == CE_NONE;
+  if (!clear) {
+    VLF("MSG: Mount, goto approach point isn't clear, going to the target without it");
+    slewDestinationDistHA = 0.0;
+    slewDestinationDistDec = 0.0;
   }
   return CE_NONE;
 }
@@ -777,6 +930,9 @@ void Goto::updateAccelerationRates() {
   axis1.setSlewAccelerationRateAbort(radsPerSecondCurrent/secondsToAccelerateAbort);
   axis2.setSlewAccelerationRate(radsPerSecondCurrent/secondsToAccelerate);
   axis2.setSlewAccelerationRateAbort(radsPerSecondCurrent/secondsToAccelerateAbort);
+  #if GOTO_SYNCHRONOUS == ON
+    gotoSynchronous.setAccelerationRates(radsPerSecondCurrent/secondsToAccelerate, radsPerSecondCurrent/secondsToAccelerateAbort);
+  #endif
 }
 
 // estimate average microseconds per step lower limit

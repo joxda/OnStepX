@@ -54,6 +54,11 @@
 #endif
 
 // GENERAL ---------------------------------------
+// Check the resolved storage device, including HAL/pinmap NV_DEFAULT selections.
+#if NV_DRIVER == NV_PICO
+  #error "Configuration (Config.h): NV_PICO flash EEPROM pauses motor control. Select an external I2C EEPROM/FRAM NV_DRIVER, e.g. NV_AT24C32."
+#endif
+
 #if defined(STEP_DIR_TMC_UART_PRESENT) && (!defined(SERIAL_TMC) || !defined(SERIAL_TMC_BAUD))
   #error "Configuration (Config.h): This PINMAP doesn't support TMC UART mode drivers"
 #endif
@@ -707,6 +712,30 @@
 
 #if GOTO_FEATURE == OFF && GOTO_PLANNER == ON
   #error "Configuration (Config.h): Setting GOTO_PLANNER ON requires GOTO_FEATURE ON."
+#endif
+
+#if GOTO_SYNCHRONOUS != OFF && GOTO_SYNCHRONOUS != ON
+  #error "Configuration (Config.h): Setting GOTO_SYNCHRONOUS unknown, use OFF or ON."
+#endif
+
+#if GOTO_FEATURE == OFF && GOTO_SYNCHRONOUS == ON
+  #error "Configuration (Config.h): Setting GOTO_SYNCHRONOUS ON requires GOTO_FEATURE ON."
+#endif
+
+#if GOTO_SYNCHRONOUS == ON && (ODRIVE_SLEW_DIRECT == ON || MKS_SLEW_DIRECT == ON || KTECH_SLEW_DIRECT == ON || SERVO_SLEW_DIRECT == ON)
+  #error "Configuration (Config.h): Setting GOTO_SYNCHRONOUS ON requires ODRIVE_SLEW_DIRECT, MKS_SLEW_DIRECT, KTECH_SLEW_DIRECT and SERVO_SLEW_DIRECT OFF."
+#endif
+
+#if GOTO_PLANNER_GRID != OFF && GOTO_PLANNER_GRID != ON
+  #error "Configuration (Config.h): Setting GOTO_PLANNER_GRID unknown, use OFF or ON."
+#endif
+
+#if GOTO_PLANNER == ON && GOTO_PLANNER_GRID == ON && GOTO_SYNCHRONOUS != ON
+  #error "Configuration (Config.h): Setting GOTO_PLANNER ON requires GOTO_SYNCHRONOUS ON, the planner checks each leg as a straight line."
+#endif
+
+#if GOTO_PLANNER_MAX_WAYPOINTS < 1 || GOTO_PLANNER_MAX_WAYPOINTS > 16
+  #error "Configuration (Config.h): Setting GOTO_PLANNER_MAX_WAYPOINTS invalid, use 1 to 16."
 #endif
 
 // PIER SIDE BEHAVIOUR

@@ -120,6 +120,11 @@ class Goto {
     // flag to indicate that encoders are present
     bool encodersPresent = false;
 
+    #if GOTO_FEATURE == ON && GOTO_PLANNER == ON
+    // true if background planning refused an initial or later segment, until the next goto
+    inline bool isRouteRefused() { return routeRefused; }
+    #endif
+
   private:
 
     #if GOTO_FEATURE == ON
@@ -129,9 +134,22 @@ class Goto {
     // start slews with approach correction and parking/homing support
     CommandError startAutoSlew();
 
+    // start the next segment of a goto in progress, false (and the goto aborted) if it fails to start
+    bool startSegment();
+
     #if GOTO_PLANNER == ON
+    // plan in the background, then start the segment on a normal-priority monitor pass
+    void queuePlan(bool initial = false);
+
     // ask the planning engine for a route to the destination, the first waypoint becomes the destination
     CommandError planSegment();
+
+    // the position a segment to this destination aims at: the approach point (GOTO_OFFSET) while tracking to the target
+    Coordinate aimPoint(Coordinate destination, GotoStage stage);
+
+    // refuse a goto whose target isn't clear of the goto zones, before it moves; an approach point or approach leg
+    // that isn't clear of every zone and limit is dropped, the goto then goes to the target without it
+    CommandError checkApproach();
     #endif
     #endif
 
@@ -177,6 +195,10 @@ class Goto {
     // the stage and destination a planned route ends at
     GotoStage  routeStage           = GG_NONE;
     Coordinate routeDestination;
+    bool       routeRefused         = false;
+    bool       planPending          = false;
+    bool       slewPending          = false;
+    bool       initialPlan          = false;
     #endif
 
     GotoSettings settings = {MFLIP_AUTOMATIC_DEFAULT == ON, meridianFlipHomeModeDefault, (PierSideSelect)PIER_SIDE_PREFERRED_DEFAULT, 1000001.0F};

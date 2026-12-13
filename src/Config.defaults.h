@@ -182,6 +182,11 @@
 #define WEATHER                       OFF
 #endif
 
+// OnStepX weather sensor readings may be retained for up to 30 minutes.
+#ifndef WEATHER_SENSOR_TIMEOUT
+#define WEATHER_SENSOR_TIMEOUT        1800                        // seconds; shared library default remains 120
+#endif
+
 // step signal
 #ifndef STEP_WAVE_FORM
 #define STEP_WAVE_FORM                PULSE
@@ -907,6 +912,23 @@
 #ifndef GOTO_PLANNER
 #define GOTO_PLANNER                  OFF                         // ON runs gotos through the waypoints of a planning engine
 #endif
+#ifndef GOTO_SYNCHRONOUS
+#define GOTO_SYNCHRONOUS              OFF                         // ON scales the axis rates so both axes move on a straight line
+#endif                                                            // in axis coordinates, starting and stopping together
+#ifndef GOTO_PLANNER_GRID
+#define GOTO_PLANNER_GRID             ON                          // ON uses the grid planning engine, OFF for an engine supplied elsewhere
+#endif
+#ifndef GOTO_PLANNER_MARGIN
+#define GOTO_PLANNER_MARGIN           2.0                         // degrees, a route keeps at least this clear of each zone and limit
+#endif
+#ifndef GOTO_PLANNER_CELL
+#define GOTO_PLANNER_CELL             20.0                        // degrees, size of the grid cells routes are found through
+#endif
+#ifndef GOTO_PLANNER_MAX_WAYPOINTS
+#define GOTO_PLANNER_MAX_WAYPOINTS    4                           // most waypoints in a planned route
+#endif
+                                                                  // GOTO_PLANNER_BOXES {{a1 min, a1 max, a2 min, a2 max}, ...}
+                                                                  // optional zones to keep clear, instrument axis degrees
 
 // meridian flip, pier side
 #ifndef MFLIP_HOME_DEFAULT
@@ -2292,7 +2314,7 @@
 #endif
 
 // flag to indicate if any motor is present
-#if defined(SERVO_MOTOR_PRESENT) || defined(STEP_DIR_MOTOR_PRESENT) || defined(ODRIVE_MOTOR_PRESENT) || defined(KTECH_MOTOR_PRESENT)
+#if defined(SERVO_MOTOR_PRESENT) || defined(STEP_DIR_MOTOR_PRESENT) || defined(ODRIVE_MOTOR_PRESENT) || defined(KTECH_MOTOR_PRESENT) || defined(MKS42D_MOTOR_PRESENT)
   #define MOTOR_PRESENT
 #endif
 
