@@ -83,6 +83,9 @@ CommandError Goto::request() {
 
 // goto equatorial position (Native or Mount coordinate system)
 CommandError Goto::request(Coordinate coords, PierSideSelect pierSideSelect, bool native) {
+  #if ALIGN_MAX_NUM_STARS > 1
+    if (transform.align.modelCalculating()) return CE_SLEW_ERR_UNSPECIFIED;
+  #endif
   if (!startupAuthority.trusted()) {
     DLF("WRN: Mount, goto rejected because startup authority is not trusted");
     startupAuthority.logStatus();
@@ -232,6 +235,9 @@ CommandError Goto::requestSync() {
 
 // sync to equatorial position (Native or Mount coordinate system)
 CommandError Goto::requestSync(Coordinate coords, PierSideSelect pierSideSelect, bool native) {
+  #if ALIGN_MAX_NUM_STARS > 1
+    if (transform.align.modelCalculating()) return CE_SLEW_ERR_UNSPECIFIED;
+  #endif
   if (!startupAuthority.trusted()) {
     DLF("WRN: Mount, sync rejected because startup authority is not trusted");
     startupAuthority.logStatus();
@@ -418,12 +424,19 @@ void Goto::rebaseSiderealTime(double radians) {
 
 // general status checks ahead of sync or goto
 CommandError Goto::validate() {
+  #if ALIGN_MAX_NUM_STARS > 1
+    if (transform.align.modelCalculating()) return CE_SLEW_ERR_UNSPECIFIED;
+  #endif
   if (!axis1.isEnabled())      return CE_SLEW_ERR_IN_STANDBY;
   if (!axis2.isEnabled())      return CE_SLEW_ERR_IN_STANDBY;
   // Parking starts its own goto with PS_PARKING set and no active goto yet.
   if (park.state == PS_PARKED || (park.state == PS_PARKING && state != GS_NONE)) return CE_SLEW_ERR_IN_PARK;
-  // Homing also starts its own goto; competing requests must not abort it.
-  if (home.state == HS_HOMING && state != GS_NONE) return CE_SLEW_IN_MOTION;
+  // Ordinary unsensed homing starts its own goto; direct centering does not.
+  #if AXIS1_SECTOR_GEAR == ON || AXIS2_TANGENT_ARM == ON
+    if (home.state == HS_HOMING) return CE_SLEW_IN_MOTION;
+  #else
+    if (home.state == HS_HOMING && (home.hasSense || state != GS_NONE)) return CE_SLEW_IN_MOTION;
+  #endif
   if (state != GS_NONE)        return CE_SLEW_IN_SLEW;
   guide.stopPulseGuides();
   if (guide.state != GU_NONE)  return CE_SLEW_IN_MOTION;
@@ -435,6 +448,11 @@ CommandError Goto::validate() {
 
 // add an align star (at the current position relative to target)
 CommandError Goto::alignAddStar(bool sync) {
+  #if ALIGN_MAX_NUM_STARS > 1
+    if (transform.align.modelCalculating()) return CE_SLEW_ERR_UNSPECIFIED;
+  #endif
+  if (park.state == PS_PARKED || park.state == PS_PARKING) return CE_SLEW_ERR_IN_PARK;
+  if (home.state == HS_HOMING || state != GS_NONE || mount.isSlewing()) return CE_SLEW_IN_MOTION;
   if (alignState.currentStar > alignState.lastStar) return CE_PARAM_RANGE;
 
   CommandError e = limits.validateSyncPole(alignState.currentStar == 1 || sync ? gotoTarget.d : lastAlignTarget.d);
@@ -473,12 +491,31 @@ CommandError Goto::alignAddStar(bool sync) {
 }
 
 // reset the alignment model
-void Goto::alignReset() {
+void Goto::alignCancel() {
+  pendingAlignmentStars = 0;
   alignState.currentStar = 0;
   alignState.lastStar = 0;
+}
+
+void Goto::alignReset() {
+  alignCancel();
   #if ALIGN_MAX_NUM_STARS > 1
     transform.align.modelClear();
   #endif
+}
+
+void Goto::alignHomeDone(bool success) {
+  uint8_t stars = pendingAlignmentStars;
+  pendingAlignmentStars = 0;
+  if (!stars || !success || !startupAuthority.trusted() || mount.motorFault() || mount.isSlewing() ||
+      park.state == PS_PARKED || park.state == PS_PARKING) return;
+  // An alignment starts with a fresh model after its prerequisite home succeeds.
+  alignReset();
+  mount.tracking(true);
+  if (!mount.isTracking()) return;
+  alignState.lastStar = stars;
+  alignState.currentStar = 1;
+  VLF("MSG: Mount, alignment started after home");
 }
 
 #if GOTO_FEATURE == ON
@@ -577,18 +614,26 @@ void Goto::poll() {
     if (!axis1.nearTarget()) nearTargetTimeoutAxis1 = now;
     if (now - nearTargetTimeoutAxis1 > 15000U) {
       DLF("WRN: Mount, goto axis1 timed out aborting slew!");
-      axis1.autoSlewAbort();
+      abort();
     }
   }
   if (axis2.isSlewing()) {
     if (!axis2.nearTarget()) nearTargetTimeoutAxis2 = now;
     if (now - nearTargetTimeoutAxis2 > 15000U) {
       DLF("WRN: Mount, goto axis2 timed out aborting slew!");
-      axis2.autoSlewAbort();
+      abort();
     }
   }
 
   if (!mount.isSlewing()) {
+    #if GOTO_SYNCHRONOUS == ON
+      if (stage != GG_ABORT && gotoSynchronous.pending()) return;
+    #endif
+    // Stopping is not necessarily arrival: an axis may have been interrupted.
+    if (stage > GG_READY_ABORT && (!axis1.motionCompleted() || !axis2.motionCompleted())) {
+      VLF("WRN: Mount, goto stopped before both axes completed");
+      stage = GG_ABORT;
+    }
     #if GOTO_PLANNER == ON
       if (stage == GG_WAYPOINT_ROUTE) {
         VLF("MSG: Mount, goto route waypoint reached");

@@ -12,6 +12,7 @@
 #include "../Mount.h"
 #include "../guide/Guide.h"
 #include "../home/Home.h"
+#include "../park/Park.h"
 #include "../limits/Limits.h"
 #include "../status/Status.h"
 
@@ -27,6 +28,7 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
     //            Returns: 1 on success
     if (command[1] == 'W' && parameter[0] == 0) {
       #if ALIGN_MAX_NUM_STARS > 1  
+        if (transform.align.modelCalculating()) { *commandError = CE_SLEW_ERR_UNSPECIFIED; return true; }
         transform.align.modelWrite();
       #endif
     } else
@@ -58,12 +60,29 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
     //            Return: 0 on failure
     //                    1 on success
     if (command[1] >= '1' && command[1] <= ALIGN_MAX_NUM_STARS + '0' && parameter[0] == 0) {
+      if (park.state == PS_PARKED || park.state == PS_PARKING) {
+        *commandError = CE_SLEW_ERR_IN_PARK;
+        return true;
+      }
+      if (home.state == HS_HOMING) {
+        *commandError = CE_SLEW_IN_MOTION;
+        return true;
+      }
+      if (state != GS_NONE) {
+        *commandError = CE_SLEW_IN_MOTION;
+        return true;
+      }
       // set current time and date before calling this routine
       #if ALIGN_AUTO_HOME == ON && GOTO_FEATURE == ON
         *commandError = home.requestWithReset();
         if (*commandError != CE_NONE) return true;
+        if (home.state == HS_HOMING) {
+          pendingAlignmentStars = command[1] - '0';
+          return true;
+        }
       #else
-        home.reset();
+        *commandError = home.reset();
+        if (*commandError != CE_NONE) return true;
       #endif
       mount.tracking(true);
 
@@ -78,10 +97,15 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
     //                    1 on success
     if (command[1] == '+' && parameter[0] == 0) {
       if (alignActive()) {
+        #if ALIGN_MAX_NUM_STARS > 1
+          if (transform.align.modelCalculating()) { *commandError = CE_SLEW_ERR_UNSPECIFIED; return true; }
+        #endif
         CommandError e = alignAddStar();
         if (e != CE_NONE) {
-          alignState.lastStar = 0;
-          alignState.currentStar = 0;
+          if (e != CE_SLEW_IN_MOTION && e != CE_SLEW_ERR_IN_PARK) {
+            alignState.lastStar = 0;
+            alignState.currentStar = 0;
+          }
           *commandError = e;
           DLF("ERR: Mount, failed to add align point");
         } else { VLF("MSG: Mount, align point added"); }
@@ -98,13 +122,21 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
     CommandError e;
 
     if (alignActive()) {
-      e = alignAddStar(true);
-      if (e != CE_NONE) {
-        alignState.lastStar = 0;
-        alignState.currentStar = 0;
-        *commandError = e;
-        DLF("ERR: Mount, failed to add align point");
-      } else { VLF("MSG: Mount, align point added"); }
+      #if ALIGN_MAX_NUM_STARS > 1
+        if (transform.align.modelCalculating()) {
+          e = CE_SLEW_ERR_UNSPECIFIED;
+        } else
+      #endif
+      {
+        e = alignAddStar(true);
+        if (e != CE_NONE) {
+          if (e != CE_SLEW_IN_MOTION && e != CE_SLEW_ERR_IN_PARK) {
+            alignState.lastStar = 0;
+            alignState.currentStar = 0;
+          }
+          DLF("ERR: Mount, failed to add align point");
+        } else { VLF("MSG: Mount, align point added"); }
+      }
     } else {
       Coordinate before = mount.getMountPosition(CR_MOUNT);
       PierSideSelect pps = settings.preferredPierSide;
@@ -113,6 +145,7 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
       Coordinate after = mount.getMountPosition(CR_MOUNT);
       if (before.pierSide != PIER_SIDE_NONE && before.pierSide != after.pierSide) mountStatus.soundAlert();
     }
+    if (e != CE_NONE) *commandError = e;
 
     if (command[1] == 'M') {
       if (e == CE_NONE) strcpy(reply, "N/A"); else
@@ -192,6 +225,11 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
         if (parameter[0] == '0')  {
           static int star = 0;
           *numericReply = false;
+          if (parameter[1] >= 'A' && parameter[1] <= 'E' && star >= ALIGN_MAX_NUM_STARS) {
+            *numericReply = true;
+            *commandError = CE_PARAM_RANGE;
+            return true;
+          }
           switch (parameter[1]) {
             case '0': sprintf(reply, "%ld",(long)round((radToArcsec(transform.align.model.ax1Cor)))); break; // ax1Cor
             case '1': sprintf(reply, "%ld",(long)round((radToArcsec(transform.align.model.ax2Cor)))); break; // ax2Cor
@@ -403,7 +441,16 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
         //                Return: 0 on failure
         //                        1 on success
         if (parameter[0] == '0') {
+          if (state != GS_NONE || park.state == PS_PARKING || home.state == HS_HOMING || mount.isSlewing()) {
+            *commandError = CE_SLEW_IN_MOTION;
+            return true;
+          }
+          if (transform.align.modelCalculating()) { *commandError = CE_SLEW_ERR_UNSPECIFIED; return true; }
           static int star;
+          if (parameter[1] >= 'A' && parameter[1] <= 'E' && star >= ALIGN_MAX_NUM_STARS) {
+            *commandError = CE_PARAM_RANGE;
+            return true;
+          }
           double d;
           GeoAlign &align = transform.align;
           const char *value = &parameter[3];
@@ -435,11 +482,13 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
                   alignReset();
                 } else
                 if (n == 1) {
-                  if (star >= 1) {
-                    alignState.lastStar = star;
-                    alignState.currentStar = star + 1;
-                    transform.align.createModel(star);
-                  }
+                  if (star >= 2) {
+                    *commandError = transform.align.createModel(star);
+                    if (*commandError == CE_NONE) {
+                      alignState.lastStar = star;
+                      alignState.currentStar = star + 1;
+                    }
+                  } else *commandError = CE_PARAM_RANGE;
                 } else
                 if (n == 2) {
                   transform.align.modelIsReady = true;
@@ -455,8 +504,7 @@ bool Goto::command(char *reply, char *command, char *parameter, bool *suppressFr
             // Mount Dec (n)
             case 'D': if (!convert.dmsToDouble(&d, &parameter[3], true, PM_HIGH)) *commandError = CE_PARAM_FORM; else transform.align.mount[star].d = degToRad(d); break;
             // Mount PierSide (and increment n)
-            case 'E':
-              if (star <= 8) {
+            case 'E': {
                 transform.align.actual[star].side = transform.align.mount[star].side = atol(&parameter[3]);
                 if (transform.mountType == ALTAZM) {
                   Coordinate temp;
