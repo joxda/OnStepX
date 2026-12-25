@@ -195,12 +195,16 @@ If no explicit timeout is supplied, home travel bounds and slew rate determine
 it. Timeout, motion errors, motor faults, or conflicting common min/max sense
 can abort the search. For ordinary two-axis homing, `home.guideDone(true)`
 performs an authoritative reset; a failed search does not assign home coordinates.
-An ordinary stop or switch-search failure retains existing coordinate trust;
-a successful two-axis search can establish trust if missing. Sector-gear and
+An ordinary switch search revokes coordinate trust; a stopped or failed search
+leaves it untrusted, while a successful two-axis search can establish trust. Sector-gear and
 tangent-arm searches center the mechanism and cannot establish missing trust.
 They retain both the pointing model and any alignment in progress.
 Motor or encoder faults and incomplete coordinate resets can revoke trust.
 Coordinate memory is marked untrusted during the search, including if power is lost.
+
+Ordinary home operations retain the completed pointing model and cancel an
+unfinished alignment. Unsensed return to home uses mount coordinates without
+the pointing model and does not reset the axis coordinate reference on arrival.
 
 A home reset stops tracking, clears rate offsets and goto first-use state,
 and restores applicable backlash/slow-slew defaults. Coordinate and motor
@@ -211,7 +215,18 @@ counter changes depend on the position source and reset authority:
 | Authoritative home/origin workflow | Can establish trust and capture nominal indexes. |
 | Ordinary non-authoritative reset | Cannot grant missing/revoked trust. |
 | Absolute motor encoder or accepted external absolute position | Subsequent resets preserve motor counters and instrument coordinates; startup explicitly establishes the home mapping before encoder counter initialization. |
-| Non-authoritative reset, no absolute source, with sync limits active | Both axes must pass the sync-limit checks before home instrument coordinates change; motor positions and the nominal sync reference are retained. A successful sensed home establishes a new reference without these checks. |
+| Non-authoritative reset, no absolute source, with sync limits active | Motor positions are retained. Sync-distance checks apply and the nominal sync reference is retained, unless the reset is an explicit Home/Reset or an unsensed alignment-start reset in a non-strict startup mode; those resets establish a new nominal reference. A successful sensed home also establishes a new reference without these checks. |
+
+`MOUNT_STARTUP_MODE SA_AUTO` or `SA_PERMISSIVE` bypasses axis sync-distance checks
+for an explicit Home/Reset and for the unsensed reset at the start of an alignment.
+`SA_STRICT` retains those checks when limits are enabled. With coordinate memory
+enabled, `SA_AUTO` and `SA_STRICT` have similar startup trust requirements, but
+differ in this reset policy. The motor counters are retained, and after both axes
+are updated successfully the reset captures a new nominal sync reference for later
+Syncs. This does not establish a new coordinate origin or restore missing/revoked
+trust. Normal Sync, startup and park restoration
+retain their existing behavior. Use it only when the mount is physically at home:
+an incorrect home position can make the coordinate-based motion limits incorrect.
 
 Automatic home at boot uses this same machinery. Failure does not silently
 establish home or allow startup to continue as though the search succeeded.

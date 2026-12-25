@@ -87,10 +87,6 @@ CommandError Home::request() {
       }
     #endif
 
-    // Mechanical centering retains both the sky reference and alignment state.
-    #if AXIS1_SECTOR_GEAR == OFF && AXIS2_TANGENT_ARM == OFF
-      goTo.alignReset();
-    #endif
     failed = false;
     wasTracking = mount.isTracking();
     #if AXIS1_SECTOR_GEAR == ON || AXIS2_TANGENT_ARM == OFF
@@ -117,6 +113,13 @@ CommandError Home::request() {
         mount.saveCoordinateMemory(false);
       #endif
       e = guide.startHome();
+      #if AXIS1_SECTOR_GEAR == OFF && AXIS2_TANGENT_ARM == OFF
+        if (e == CE_NONE || guide.state != GU_NONE) {
+          // A switch search establishes the mount orientation anew.
+          startupAuthority.invalidateHomeReference();
+          if (goTo.alignActive()) goTo.alignCancel();
+        }
+      #endif
       if (e != CE_NONE) {
         failed = true;
         // A partially started search remains active until its axes stop.
@@ -133,7 +136,8 @@ CommandError Home::request() {
         VLF("MSG: Mount, moving to home");
         state = HS_HOMING;
 
-        CommandError result = goTo.request(homePosition, PSS_EAST_ONLY, false);
+        CommandError result = goTo.request(homePosition, PSS_EAST_ONLY, TargetFrame::Mount);
+        if (result == CE_NONE && goTo.alignActive()) goTo.alignCancel();
         if (result != CE_NONE) {
           DF("WRN: Mount, moving to home goto failed (code "); D(result); DLF(")");
           state = HS_NONE;
@@ -175,7 +179,7 @@ CommandError Home::request() {
 }
 
 // reset mount, moves to the home position first if home switches are present
-CommandError Home::requestWithReset() {
+CommandError Home::requestWithReset(bool allowDistantSync) {
   #if GOTO_FEATURE == OFF
     DLF("WRN: Mount, reset/home rejected because goto is disabled");
     return CE_SLEW_ERR_UNSPECIFIED;
@@ -190,7 +194,7 @@ CommandError Home::requestWithReset() {
   }
   if (hasSense) {
     return request();
-  } else return reset();
+  } else return reset(true, false, false, allowDistantSync);
 }
 
 // clear home state on abort
@@ -360,11 +364,20 @@ void Home::poll() {
 void Home::requestDone() {
   state = HS_NONE;
   failed = false;
-  reset(false);
+  // Unsensed return home provides no new coordinate reference.
+  resetTracking();
+}
+
+void Home::resetTracking() {
+  mount.tracking(false);
+  mount.trackingRate = hzToSidereal(TRACKING_RATE_DEFAULT_HZ);
+  mount.trackingRateOffsetRA = 0.0F;
+  mount.trackingRateOffsetDec = 0.0F;
+  goTo.firstGoto = true;
 }
 
 // reset mount at home
-CommandError Home::reset(bool fullReset, bool authoritative, bool initializeCoordinates) {
+CommandError Home::reset(bool fullReset, bool authoritative, bool initializeCoordinates, bool allowDistantSync) {
   #if ALIGN_MAX_NUM_STARS > 1
     if (transform.align.modelCalculating()) return CE_SLEW_ERR_UNSPECIFIED;
   #endif
@@ -386,11 +399,7 @@ CommandError Home::reset(bool fullReset, bool authoritative, bool initializeCoor
   init();
 
   // stop tracking and set default rate
-  mount.tracking(false);
-  mount.trackingRate = hzToSidereal(TRACKING_RATE_DEFAULT_HZ);
-  mount.trackingRateOffsetRA = 0.0F;
-  mount.trackingRateOffsetDec = 0.0F;
-  goTo.firstGoto = true;
+  resetTracking();
 
   tasks.yieldMicros(10000);
 
@@ -413,9 +422,9 @@ CommandError Home::reset(bool fullReset, bool authoritative, bool initializeCoor
 
     CommandError e = CE_NONE;
     if (syncCoordinates) {
-      // Adjust the home mapping like Sync, retaining counters and nominal indexes.
-      e = limits.validateInstrumentCoordinate(1, homePosition.a1);
-      if (e == CE_NONE) e = limits.validateInstrumentCoordinate(2, homePosition.a2);
+      // Adjust the home mapping like Sync, retaining motor counters.
+      e = limits.validateInstrumentCoordinate(1, homePosition.a1, allowDistantSync);
+      if (e == CE_NONE) e = limits.validateInstrumentCoordinate(2, homePosition.a2, allowDistantSync);
       if (e != CE_NONE) {
         DLF("WRN: Home::reset(), coordinate adjustment rejected by sync threshold");
         if (fullReset) mount.enable(MOUNT_ENABLE_IN_STANDBY == ON);
@@ -454,7 +463,9 @@ CommandError Home::reset(bool fullReset, bool authoritative, bool initializeCoor
     if (syncCoordinates) mount.syncFromOnStepToEncoders = true;
   }
 
-  if (resetCoordinates || authoritative) mount.captureNominalIndexPositions();
+  // An explicit bypass establishes the new mapping as the sync reference only
+  // after both axes have been updated successfully.
+  if (resetCoordinates || authoritative || (syncCoordinates && allowDistantSync)) mount.captureNominalIndexPositions();
 
   axis1.setBacklash(mount.settings.backlash.axis1);
   axis2.setBacklash(mount.settings.backlash.axis2);
@@ -467,7 +478,7 @@ CommandError Home::reset(bool fullReset, bool authoritative, bool initializeCoor
     mount.enable(MOUNT_ENABLE_IN_STANDBY == ON);
 
     #if GOTO_FEATURE == ON
-      goTo.alignReset();
+      if (goTo.alignActive()) goTo.alignCancel();
     #endif
 
     VF("MSG: Mount, reset at home (");
