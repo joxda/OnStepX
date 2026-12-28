@@ -85,7 +85,7 @@ bool ServoMotor::init() {
     }
   #endif
 
-  encoder->setOrigin(encoderOrigin);
+  encoder->restoreOriginNative(encoderOrigin);
 
   if (!driver->init(normalizedReverse)) { DF("ERR:"); D(axisPrefix); DLF("no motor driver!"); return false; }
 
@@ -106,14 +106,16 @@ bool ServoMotor::init() {
     VF("success");
     if (useFastHardwareTimers) {
       if (!tasks.requestHardwareTimer(taskHandle, 0)) {
-        VF(" (no hardware timer!)");
+        VLF(" (no hardware timer!)");
+        DF("WRN:"); D(axisPrefix); DLF("no hardware timer; using software");
       } else {
         maxFrequency = (1000000.0F/HAL_MAXRATE_LOWER_LIMIT)/2.0F;
+        VLF("");
       };
-    }
-    VLF("");
+    } else { VLF(""); }
   } else {
     VLF("FAILED!");
+    DF("ERR:"); D(axisPrefix); DLF("servo task allocation failed");
     return false;
   }
 
@@ -292,7 +294,7 @@ void ServoMotor::setSlewing(bool state) {
 // Apply an absolute reference and verify that the encoder accepted it.
 bool ServoMotor::encoderSetOrigin(int32_t origin) {
   if (!ready) return false;
-  encoder->setOrigin(origin);
+  encoder->restoreOriginNative(origin);
   const uint32_t expectedOrigin = origin == ENCODER_ORIGIN_UNSET ? 0U : (uint32_t)origin;
   return encoder->origin == expectedOrigin;
 }
@@ -461,9 +463,9 @@ void ServoMotor::poll() {
     #ifndef SERVO_SAFETY_DISABLE
       // if above SERVO_SAFETY_STALL_POWER (33% default) and we're not moving something is seriously wrong, so shut it down
       if (labs(encoderCounts - lastEncoderCounts) < 10 && abs(velocityPercent) >= SERVO_SAFETY_STALL_POWER) {
-        DF("WRN:"); D(axisPrefix); DF("stall detected!");
-        DF(" control->in = "); D(control->in); DF(", control->set = "); D(control->set);
-        DF(", control->out = "); D(control->out); DF(", velocity % = "); DL(velocityPercent);
+        DF("WRN:"); D(axisPrefix); DLF("stall detected!");
+        DF("WRN:"); D(axisPrefix); DF("input="); D(control->in); DF(" target="); DL(control->set);
+        DF("WRN:"); D(axisPrefix); DF("output="); D(control->out); DF(" velocity %="); DL(velocityPercent);
         enable(false);
         safetyShutdown = true;
       }
@@ -474,8 +476,7 @@ void ServoMotor::poll() {
       if (errorGrowth > SERVO_SAFETY_RUNAWAY_DEADBAND && abs(velocityPercent) >= 90) {
         movingAwaySeconds++;
         if (movingAwaySeconds >= 3) {
-          DF("WRN:"); D(axisPrefix); DF("runaway detected!");
-          DLF(" >= 90% commanded velocity while moving away from the target!");
+          DF("WRN:"); D(axisPrefix); DLF("runaway: >=90% speed, moving away from target");
           enable(false);
           safetyShutdown = true;
         }
@@ -483,8 +484,7 @@ void ServoMotor::poll() {
 
       // if we were below -33% and above 33% power in a one second period something is seriously wrong, so shut it down
       if (wasBelow33 && wasAbove33) {
-        DF("WRN:"); D(axisPrefix); DF("oscillation detected!");
-        DLF(" below -33% and above 33% power in a 1 second period!");
+        DF("WRN:"); D(axisPrefix); DLF("oscillation: power crossed +/-33% in 1 s");
         enable(false);
         safetyShutdown = true;
       }

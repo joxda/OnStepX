@@ -87,7 +87,7 @@ CommandError Goto::request(Coordinate coords, PierSideSelect pierSideSelect, Tar
     if (transform.align.modelCalculating()) return CE_SLEW_ERR_UNSPECIFIED;
   #endif
   if (!startupAuthority.trusted()) {
-    DLF("WRN: Mount, goto rejected because startup authority is not trusted");
+    DLF("WRN: Mount, goto rejected: SA not trusted");
     startupAuthority.logStatus();
     return CE_SLEW_ERR_UNSPECIFIED;
   }
@@ -240,7 +240,7 @@ CommandError Goto::requestSync(Coordinate coords, PierSideSelect pierSideSelect,
     if (transform.align.modelCalculating()) return CE_SLEW_ERR_UNSPECIFIED;
   #endif
   if (!startupAuthority.trusted()) {
-    DLF("WRN: Mount, sync rejected because startup authority is not trusted");
+    DLF("WRN: Mount, sync rejected: SA not trusted");
     startupAuthority.logStatus();
     return CE_SLEW_ERR_UNSPECIFIED;
   }
@@ -568,7 +568,7 @@ void Goto::poll() {
   #if GOTO_SYNCHRONOUS == ON
     if (stage != GG_ABORT && !abortRequested) {
       CommandError e = gotoSynchronous.poll();
-      if (e != CE_NONE) { VF("MSG: Mount, goto delayed axis start failed with error "); VL(e); startFailed = true; }
+      if (e != CE_NONE) { DF("ERR: Mount, goto delayed axis start failed, code "); DL(e); startFailed = true; }
     }
   #endif
 
@@ -822,7 +822,7 @@ void Goto::poll() {
 bool Goto::startSegment() {
   CommandError e = startAutoSlew();
   if (e == CE_NONE) return true;
-  VF("MSG: Mount, goto segment failed to start with error "); VL(e);
+  DF("ERR: Mount, goto segment start failed, code "); DL(e);
   axis1.autoSlewAbort();
   axis2.autoSlewAbort();
   #if GOTO_SYNCHRONOUS == ON

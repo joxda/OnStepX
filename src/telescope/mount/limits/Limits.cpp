@@ -36,7 +36,8 @@ void Limits::init() {
 
   // start limit monitor task
   VF("MSG: Mount, start limits monitor task (rate 100ms priority 2)... ");
-  if (tasks.add(100, 0, true, 2, limitsWrapper, "MtLimit")) { VLF("success"); } else { VLF("FAILED!"); }
+  if (tasks.add(100, 0, true, 2, limitsWrapper, "MtLimit")) { VLF("success"); }
+  else { VLF("FAILED!"); DLF("ERR: Mount, limits monitor task failed"); }
 }
 
 // target coordinate check ahead of sync, goto, etc.
@@ -380,7 +381,7 @@ void Limits::poll() {
             if (e != CE_NONE) {
               stopAxis1(GA_FORWARD);
               error.meridian.west = true;
-              DF("WRN: Limits::limitPoll(), goto for automatic meridian flip failed ("); D(e); DL(")");
+              DF("WRN: Limits, automatic meridian flip goto failed ("); D(e); DL(")");
             }
           } else
         #endif
@@ -426,7 +427,7 @@ void Limits::poll() {
           if (e != CE_NONE) {
             stopAxis1(GA_FORWARD);
             error.limit.axis1.max = true;
-            DF("WRN: Limits::limitPoll(), goto for automatic meridian flip failed ("); D(e); DL(")");
+            DF("WRN: Limits, automatic meridian flip goto failed ("); D(e); DL(")");
           }
         } else
       #endif
