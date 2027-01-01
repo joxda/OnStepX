@@ -2,7 +2,6 @@
 // Pin map for SAL_XB1 (ESP32S)
 #pragma once
 
-// Intended NV_DEFAULT storage: NV_ESP (ESP32 flash EEPROM emulation).
 
 #if defined(ESP32)
 

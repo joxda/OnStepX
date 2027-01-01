@@ -2,9 +2,15 @@
 // Pin map for JTW Manticore (ESP32S)
 #pragma once
 
-// Intended NV_DEFAULT storage: NV_ESP (ESP32 flash EEPROM emulation).
 
 #if defined(ESP32)
+
+// Manticore's remote GPIO is provided by its SWS processor.
+#if GPIO_DEVICE != OFF
+  #error "MANTICORE selects GPIO_DEVICE SWS automatically; remove the GPIO_DEVICE override or set it to OFF."
+#endif
+#undef GPIO_DEVICE
+#define GPIO_DEVICE SWS
 
 // let any special processing the pinmap needs happen
 #define PIN_INIT() { \
